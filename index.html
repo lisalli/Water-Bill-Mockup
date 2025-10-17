@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI Water Bill</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Tailwind via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-white text-gray-900">
+  <div id="root"></div>
+
+  <!-- React + ReactDOM (CDN) -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <!-- Babel to transpile JSX in-browser -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useMemo, useRef, useState } = React;
+
+    // Utils
+    const makeId = () => Math.random().toString(36).slice(2, 8).toUpperCase();
+    const fmt = (n) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(n);
+    const nowStamp = () => {
+      const d = new Date();
+      return {
+        date: d.toLocaleDateString(undefined, { month: "short", day: "2-digit", year: "numeric" }),
+        time: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
+    };
+    function estimateWaterML_FromQuestion(question, predictedAnswerLen) {
+      const qLen = question.trim().length;
+      const aLen = predictedAnswerLen;
+      const perCharML = 0.04; // demo heuristic
+      const overhead = 6;
+      return Math.max(overhead + perCharML * (qLen + aLen), 3);
+    }
+    function toCups(ml) {
+      const cups = ml / 240;
+      return { cups, label: `≈ ${fmt(cups)} cup${cups >= 1.95 ? "s" : ""} of water` };
+    }
+    function mockAnswer(prompt) {
+      const seed = prompt.replace(/\s+/g, " ").trim();
+      const base =
+        "Here’s a concise, human-readable reply that captures the gist and offers one next step. This placeholder stands in for the AI output while you prototype layout, tone, and the water-cost moment.";
+      const tail = seed ? `\n\nYou asked: “${seed.slice(0, 120)}${seed.length > 120 ? "…" : ""}”.` : "";
+      return base + tail;
+    }
+
+    function Meter({ points }) {
+      return (
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-gray-500">Water Points</span>
+          <div className="h-2 w-28 overflow-hidden rounded-full border">
+            <div className="h-full bg-sky-500 transition-[width]" style={{ width: `${Math.max(0, Math.min(100, points))}%` }} />
+          </div>
+          <span className="font-mono text-xs tabular-nums">{points}</span>
+        </div>
+      );
+    }
+
+    function AskCard({ question, setQuestion, onAsk, items, goReceipt }) {
+      return (
+        <div className="rounded-2xl border p-4 shadow-sm">
+          <h2 className="text-base font-semibold">Ask a question</h2>
+          <p className="mt-1 text-sm text-gray-600">Your answer unlocks after checkout; the water cost is shown upfront.</p>
+          <textarea
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            placeholder="Type your AI question…"
+            className="mt-3 h-36 w-full resize-none rounded-xl border p-3 font-sans text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
+          />
+          <div className="mt-3 flex gap-2">
+            <button
+              onClick={onAsk}
+              disabled={!question.trim()}
+              className="rounded-xl bg-black px-4 py-2 text-white disabled:opacity-40"
+            >
+              Continue to Checkout
+            </button>
+            {items.length > 0 && (
+              <button onClick={goReceipt} className="rounded-xl border px-4 py-2">View Receipt</button>
+            )}
+          </div>
+          {items.length > 0 && (
+            <p className="mt-3 text-xs text-gray-500">
+              You have {items.length} item{items.length>1?"s":""} in this session.
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    function CheckoutCard({ question, predictedLen, setPredictedLen, currentEstimate, confirmAdd }) {
+      const { label } = toCups(currentEstimate);
+      return (
+        <div className="rounded-2xl border p-4 shadow-sm">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-base font-semibold">Checkout</h2>
+            <span className="font-mono text-xs text-gray-500">Answer will show on receipt</span>
+          </div>
+
+          <div className="rounded-xl border p-3">
+            <p className="text-xs font-medium text-gray-500">Your question</p>
+            <p className="mt-2 whitespace-pre-wrap text-sm">{question}</p>
+          </div>
+
+          <div className="mt-4 grid gap-3 md:grid-cols-3">
+            <div className="rounded-xl border p-3">
+              <p className="text-xs text-gray-500">Estimated water for this query</p>
+              <p className="mt-1 text-2xl font-semibold tracking-tight">{fmt(currentEstimate)} ml</p>
+              <p className="text-xs text-gray-500">{label}</p>
+            </div>
+            <div className="rounded-xl border p-3">
+              <p className="text-xs text-gray-500">Predicted answer length</p>
+              <input
+                type="range"
+                min={80}
+                max={800}
+                step={20}
+                value={predictedLen}
+                onChange={(e) => setPredictedLen(Number(e.target.value))}
+                className="mt-2 w-full"
+              />
+              <p className="mt-1 font-mono text-xs">{predictedLen} chars</p>
+              <p className="text-xs text-gray-500">(For estimation only — real answer is generated after checkout.)</p>
+            </div>
+            <div className="flex items-end">
+              <button onClick={confirmAdd} className="w-full rounded-xl bg-black px-4 py-3 text-white">
+                Pay with Water & Reveal Answer
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function Row({ k, v, bold }) {
+      return (
+        <div className="flex items-center justify-between text-sm">
+          <span className={bold ? "font-semibold" : "text-gray-700"}>{k}</span>
+          <span className={`font-mono tabular-nums ${bold ? "font-semibold" : ""}`}>{v}</span>
+        </div>
+      );
+    }
+
+    function RunningTotal({ items, fees, total }) {
+      return (
+        <div className="rounded-2xl border p-4 shadow-sm">
+          <h3 className="text-sm font-semibold">Session Summary</h3>
+          <ul className="mt-3 space-y-2">
+            {items.length === 0 && <li className="text-sm text-gray-500">No items yet.</li>}
+            {items.map((it, i) => (
+              <li key={i} className="rounded-lg border p-2">
+                <p className="text-xs text-gray-500">Q{i + 1}</p>
+                <p className="line-clamp-2 text-sm">{it.q}</p>
+                <p className="mt-1 font-mono text-sm tabular-nums">{fmt(it.ml)} ml</p>
+              </li>
+            ))}
+          </ul>
+
+          {items.length > 0 && (
+            <div className="mt-4 rounded-xl bg-gray-50 p-3">
+              <Row k="Subtotal" v={`${fmt(items.reduce((s, it) => s + it.ml, 0))} ml`} />
+              <Row k="Cooling fee (10%)" v={`${fmt(fees.cooling)} ml`} />
+              <Row k="Processing (4%)" v={`${fmt(fees.processing)} ml`} />
+              <Row k="Paper offset" v={`${fmt(fees.paper)} ml`} />
+              <div className="mt-2 border-t pt-2">
+                <Row k="TOTAL WATER USED" v={`${fmt(total)} ml`} bold />
+                <p className="mt-1 text-xs text-gray-500">{toCups(total).label}</p>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function ReceiptPanel({ refEl, items, sessionId, date, time, fees, total, onPrint, onNew }) {
+      const subtotal = items.reduce((s, it) => s + it.ml, 0);
+      const cupStr = toCups(total).label;
+      return (
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="rounded-2xl border p-4 shadow-sm">
+            <h2 className="text-base font-semibold">Receipt</h2>
+            <p className="mt-1 text-sm text-gray-600">Answer is revealed below and in the printable 80mm layout.</p>
+            <div className="mt-4 flex gap-2">
+              <button onClick={onPrint} className="rounded-xl bg-black px-4 py-2 text-white">Print</button>
+              <button onClick={onNew} className="rounded-xl border px-4 py-2">New Session</button>
+            </div>
+          </div>
+
+          <div className="md:row-span-2">
+            <div ref={refEl} className="mx-auto w-full max-w-sm rounded-2xl border p-4 font-mono text-sm shadow-sm">
+              <div className="text-center">
+                <p>THE INTELLIGENCE TAX</p>
+                <p>WATER BILL — AI QUERY SUMMARY</p>
+                <div className="my-2 border-t" />
+                <p>Date: {date}  Time: {time}</p>
+                <p>Session ID: {sessionId}</p>
+                <div className="my-2 border-t" />
+              </div>
+
+              <p className="mb-1">QUESTION LOG:</p>
+              {items.map((it, idx) => (
+                <div key={idx} className="mb-2">
+                  <div className="flex justify-between">
+                    <span className="mr-2 max-w-[70%] truncate">{idx + 1}. "{it.q}"</span>
+                    <span>{fmt(it.ml)} ml</span>
+                  </div>
+                  <div className="mt-1 whitespace-pre-wrap text-[12px] leading-snug text-gray-700">
+                    {it.a}
+                  </div>
+                </div>
+              ))}
+
+              <div className="my-2 border-t" />
+              <div className="flex justify-between"><span>Subtotal (Inference Water Use)</span><span>{fmt(subtotal)} ml</span></div>
+              <div className="flex justify-between"><span>Cooling Fee (Data Center Ops)</span><span>{fmt(fees.cooling)} ml</span></div>
+              <div className="flex justify-between"><span>Processing Energy Conversion</span><span>{fmt(fees.processing)} ml</span></div>
+              <div className="flex justify-between"><span>Paper Output + Ink Offset</span><span>{fmt(fees.paper)} ml</span></div>
+              <div className="my-2 border-t" />
+              <div className="flex justify-between font-semibold"><span>TOTAL WATER USED</span><span>{fmt(total)} ml</span></div>
+              <div className="text-center text-xs text-gray-600">{cupStr}</div>
+              <div className="my-2 border-t" />
+
+              <p className="text-center">PAID BY: Curiosity</p>
+              <p className="text-center">TRANSACTION TYPE: Multi-Prompt Session</p>
+              <div className="my-2 border-t" />
+              <p className="text-center">Track your total footprint</p>
+              <p className="text-center">(scan QR in exhibition)</p>
+            </div>
+            <p className="mt-3 text-xs text-gray-500">Tip: In production, map this markup to your thermal-printer template.</p>
+          </div>
+        </div>
+      );
+    }
+
+    function App() {
+      const [step, setStep] = useState("ask"); // ask | checkout | receipt
+      const [sessionId] = useState(makeId());
+      const [{ date, time }] = useState(nowStamp());
+      const [question, setQuestion] = useState("");
+      const [predictedLen, setPredictedLen] = useState(220);
+      const [items, setItems] = useState([]); // {q,a,ml}
+      const [points, setPoints] = useState(100);
+      const printRef = useRef(null);
+
+      const currentEstimate = useMemo(() => {
+        if (!question) return 0;
+        return estimateWaterML_FromQuestion(question, predictedLen);
+      }, [question, predictedLen]);
+
+      const subtotal = useMemo(() => items.reduce((s, it) => s + it.ml, 0), [items]);
+      const fees = useMemo(() => ({
+        cooling: subtotal * 0.1,
+        processing: subtotal * 0.04,
+        paper: Math.min(2.5, Math.max(0.6, items.length * 0.5)),
+      }), [subtotal, items.length]);
+      const total = subtotal + fees.cooling + fees.processing + fees.paper;
+
+      function onAsk() {
+        if (!question.trim()) return;
+        setStep("checkout");
+      }
+      function confirmAdd() {
+        const a = mockAnswer(question);                            // generate AFTER checkout
+        const ml = estimateWaterML_FromQuestion(question, a.length);
+        const next = [...items, { q: question.trim(), a: a.trim(), ml }];
+        setItems(next);
+        setPoints((p) => Math.max(0, p - Math.round(ml / 5)));
+        setQuestion("");
+        setPredictedLen(220);
+        setStep("ask");
+      }
+      function goReceipt() {
+        if (items.length === 0) return;
+        setStep("receipt");
+      }
+      function resetAll() {
+        setItems([]); setQuestion(""); setPredictedLen(220); setPoints(100); setStep("ask");
+      }
+      function handlePrint() { window.print(); }
+
+      return (
+        <div className="min-h-screen">
+          <header className="sticky top-0 z-10 border-b bg-white/70 backdrop-blur">
+            <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-sky-100">💧</span>
+                <h1 className="text-lg font-semibold tracking-tight">AI Water Bill</h1>
+                <div className="ml-4 hidden items-center gap-2 rounded-full border px-3 py-1 text-xs text-gray-600 md:flex">
+                  <span>Session</span>
+                  <span className="font-mono tabular-nums">{sessionId}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-4">
+                <Meter points={points} />
+                <span className="hidden text-xs text-gray-500 md:block">{date} · {time}</span>
+              </div>
+            </div>
+          </header>
+
+          <main className="mx-auto max-w-5xl px-4 py-8">
+            <div className="grid gap-6 md:grid-cols-5">
+              <section className="md:col-span-3">
+                {step === "ask" && (
+                  <AskCard
+                    question={question}
+                    setQuestion={setQuestion}
+                    onAsk={onAsk}
+                    items={items}
+                    goReceipt={goReceipt}
+                  />
+                )}
+
+                {step === "checkout" && (
+                  <CheckoutCard
+                    question={question}
+                    setPredictedLen={setPredictedLen}
+                    predictedLen={predictedLen}
+                    currentEstimate={currentEstimate}
+                    confirmAdd={confirmAdd}
+                  />
+                )}
+
+                {step === "receipt" && (
+                  <ReceiptPanel
+                    refEl={printRef}
+                    items={items}
+                    sessionId={sessionId}
+                    date={date}
+                    time={time}
+                    fees={fees}
+                    total={total}
+                    onPrint={handlePrint}
+                    onNew={resetAll}
+                  />
+                )}
+              </section>
+
+              <aside className="md:col-span-2">
+                <RunningTotal items={items} fees={fees} total={total} />
+                {items.length > 0 && step !== "receipt" && (
+                  <div className="mt-4 flex gap-2">
+                    <button onClick={goReceipt} className="rounded-xl border px-4 py-2 text-sm hover:bg-gray-50">View Receipt</button>
+                    <button onClick={resetAll} className="rounded-xl border px-4 py-2 text-sm hover:bg-gray-50">New Session</button>
+                  </div>
+                )}
+              </aside>
+            </div>
+          </main>
+
+          <footer className="mx-auto max-w-5xl px-4 pb-10 text-xs text-gray-500">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-6">
+              <span>“Every word drinks the finite.”</span>
+              <span>© {new Date().getFullYear()} Intelligence Tax</span>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
